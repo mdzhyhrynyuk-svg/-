@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Army Chat</title>
+    <style>
+      body {
+        font-family: Arial, sans-serif;
+        margin: 20px;
+      }
+
+      video {
+        width: 45%;
+        max-width: 520px;
+        background: #111;
+        border: 1px solid #555;
+      }
+
+      button,
+      input {
+        margin: 6px 4px 6px 0;
+        padding: 8px 10px;
+      }
+
+      #status {
+        margin-top: 10px;
+        font-weight: bold;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Army Chat</h1>
+
+    <div>
+      <button id="startCameraButton">Включить камеру</button>
+      <button id="joinButton">Подключиться</button>
+      <button id="toggleMicButton" disabled>Выключить микрофон</button>
+      <button id="toggleCameraButton" disabled>Выключить камеру</button>
+      <button id="hangupButton" disabled>Завершить</button>
+    </div>
+
+    <div>
+      <video id="localVideo" autoplay muted playsinline></video>
+      <video id="remoteVideo" autoplay playsinline></video>
+    </div>
+
+    <div id="status">Нажми “Включить камеру”.</div>
+
+    <script src="/config.js"></script>
+    <script>
+      const defaultSignalServer = location.hostname === "localhost" || location.hostname === "127.0.0.1"
+        ? location.origin
+        : window.ARMY_CHAT_SIGNAL_SERVER;
+
+      const startCameraButton = document.getElementById("startCameraButton");
+      const joinButton = document.getElementById("joinButton");
+      const toggleMicButton = document.getElementById("toggleMicButton");
+      const toggleCameraButton = document.getElementById("toggleCameraButton");
+      const hangupButton = document.getElementById("hangupButton");
+      const localVideo = document.getElementById("localVideo");
+      const remoteVideo = document.getElementById("remoteVideo");
+      const statusBox = document.getElementById("status");
+
+      let socket = null;
+      let localStream = null;
+      let peerConnection = null;
+      let roomId = null;
+      let micEnabled = true;
+      let cameraEnabled = true;
+
+      const iceServers = [
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun1.l.google.com:19302" }
+      ];
+
+      function loadScript(src) {
+        return new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = src;
+          script.onload = resolve;
+          script.onerror = () => reject(new Error(`Не удалось загрузить ${src}`));
+          document.head.appendChild(script);
+        });
+      }
+
+      async function ensureSocketClient() {
+        if (window.io) return;
+
+        const signalServer = defaultSignalServer;
+        if (!signalServer) {
+          throw new Error("Не задан адрес signaling-сервера в config.js.");
+        }
+
+        await loadScript(`${signalServer}/socket.io/socket.io.js`);
+      }
+
+      function setStatus(text) {
+        statusBox.textContent = text;
+      }
+
+      async function connectSocket() {
+        if (socket?.connected) return;
+
+        await ensureSocketClient();
+
+        const signalServer = defaultSignalServer;
+        if (!signalServer) {
+          throw new Error("Не задан адрес signaling-сервера в config.js.");
+        }
+
+        socket = io(signalServer, {
+          transports: ["websocket", "polling"]
+        });
+
+        socket.on("connect", () => {
+          setStatus("Сервер подключен.");
+        });
+
+        socket.on("connect_error", (error) => {
+          setStatus(`Ошибка подключения к серверу: ${error.message}`);
+        });
+
+        socket.on("waiting", () => {
+          setStatus("Ждем второго человека.");
+        });
+
+        socket.on("matched", ({ roomId: matchedRoomId, isCaller }) => {
+          roomId = matchedRoomId;
+          setStatus("Собеседник найден. Создаем звонок.");
+
+          if (isCaller) {
+            makeOffer();
+          }
+        });
+
+        socket.on("joined-room", ({ isCaller }) => {
+          if (isCaller) {
+            makeOffer();
+          } else {
+            setStatus("Ждем второго человека в комнате.");
+          }
+        });
+
+        socket.on("peer-joined", () => {
+          setStatus("Второй человек зашел. Создаем звонок.");
+        });
+
+        socket.on("offer", async ({ offer }) => {
+          await peerConnection.setRemoteDescription(offer);
+          const answer = await peerConnection.createAnswer();
+          await peerConnection.setLocalDescription(answer);
+          socket.emit("answer", { roomId, answer });
+        });
+
+        socket.on("answer", async ({ answer }) => {
+          await peerConnection.setRemoteDescription(answer);
+        });
+
+        socket.on("ice-candidate", async ({ candidate }) => {
+          if (peerConnection) {
+            await peerConnection.addIceCandidate(candidate);
+          }
+        });
+
+        socket.on("room-full", () => {
+          setStatus("Комната уже заполнена. Выбери другое название комнаты.");
+          hangup();
+        });
+
+        socket.on("peer-left", () => {
+          remoteVideo.srcObject = null;
+          setStatus("Собеседник вышел.");
+        });
+      }
+
+      async function startCamera() {
+        localStream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: true
+        });
+
+        localVideo.srcObject = localStream;
+        toggleMicButton.disabled = false;
+        toggleCameraButton.disabled = false;
+        setStatus("Камера и микрофон включены. Теперь можно присоединиться к комнате.");
+      }
+
+      function createPeerConnection() {
+        peerConnection = new RTCPeerConnection({ iceServers });
+
+        localStream.getTracks().forEach((track) => {
+          peerConnection.addTrack(track, localStream);
+        });
+
+        peerConnection.ontrack = (event) => {
+          remoteVideo.srcObject = event.streams[0];
+          setStatus("Собеседник подключен.");
+        };
+
+        peerConnection.onicecandidate = (event) => {
+          if (event.candidate) {
+            socket.emit("ice-candidate", {
+              roomId,
+              candidate: event.candidate
+            });
+          }
+        };
+
+        peerConnection.onconnectionstatechange = () => {
+          setStatus(`Статус соединения: ${peerConnection.connectionState}`);
+        };
+      }
+
+      async function makeOffer() {
+        const offer = await peerConnection.createOffer();
+        await peerConnection.setLocalDescription(offer);
+        socket.emit("offer", { roomId, offer });
+      }
+
+      async function joinRoom() {
+        if (!localStream) {
+          await startCamera();
+        }
+
+        await connectSocket();
+        createPeerConnection();
+        socket.emit("find-partner");
+        joinButton.disabled = true;
+        hangupButton.disabled = false;
+        setStatus("Ищем собеседника.");
+      }
+
+      function hangup() {
+        socket?.emit("leave-room");
+
+        if (peerConnection) {
+          peerConnection.close();
+          peerConnection = null;
+        }
+
+        remoteVideo.srcObject = null;
+        joinButton.disabled = false;
+        hangupButton.disabled = true;
+        setStatus("Звонок завершен. Можно присоединиться заново.");
+      }
+
+      startCameraButton.addEventListener("click", async () => {
+        try {
+          await startCamera();
+        } catch (error) {
+          setStatus(`Ошибка камеры/микрофона: ${error.message}`);
+        }
+      });
+
+      joinButton.addEventListener("click", async () => {
+        try {
+          await joinRoom();
+        } catch (error) {
+          setStatus(`Ошибка подключения: ${error.message}`);
+        }
+      });
+
+      toggleMicButton.addEventListener("click", () => {
+        micEnabled = !micEnabled;
+        localStream.getAudioTracks().forEach((track) => {
+          track.enabled = micEnabled;
+        });
+        toggleMicButton.textContent = micEnabled ? "Выключить микрофон" : "Включить микрофон";
+      });
+
+      toggleCameraButton.addEventListener("click", () => {
+        cameraEnabled = !cameraEnabled;
+        localStream.getVideoTracks().forEach((track) => {
+          track.enabled = cameraEnabled;
+        });
+        toggleCameraButton.textContent = cameraEnabled ? "Выключить камеру" : "Включить камеру";
+      });
+
+      hangupButton.addEventListener("click", hangup);
+    </script>
+  </body>
+</html>
